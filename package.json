@@ -1,0 +1,11 @@
+{
+  "name": "mctap",
+  "version": "0.1.0",
+  "description": "Call MCP servers from the shell",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "bin": "mctap.mjs",
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test" }
+}
