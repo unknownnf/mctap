@@ -18,7 +18,7 @@ const fake = createServer(async (req, res) => {
   if (req.method === 'GET') {
     const [, ref, file] = req.url.split('/');
     downloads.push(ref);
-    if (!['main', `v${version}`].includes(ref) || !['mctap.mjs', 'client.mjs', 'login.mjs', 'package.json'].includes(file)) {
+    if (!['main', 'v1.2.3'].includes(ref) || !['mctap.mjs', 'client.mjs', 'login.mjs', 'stats.mjs', 'package.json'].includes(file)) {
       return res.writeHead(404).end();
     }
     return res.end(readFileSync(join(import.meta.dirname, file)));
@@ -49,19 +49,19 @@ test('installs over an older version, and a failed update changes nothing', asyn
   await shell('mkdir -p .local/bin .local/share/mctap && echo old > .local/share/mctap/mctap.mjs && ln -s "$HOME/.local/share/mctap/mctap.mjs" .local/bin/mctap');
   const { code, stdout, stderr } = await install();
   assert.deepEqual([code, stderr], [0, '']);
-  assert.deepEqual(downloads, Array(4).fill('main'));
+  assert.deepEqual(downloads, Array(5).fill('main'));
   assert.match(stdout, /^Installed .*\/\.local\/bin\/mctap\nTo use it, add/);
   assert.match((await installed('mctap --help')).stdout, /^mctap /);
 
   assert.notEqual((await install('v999.0.0')).code, 0);
   assert.match((await installed('mctap --help')).stdout, /^mctap /);
-  assert.equal((await shell('ls .local/share/mctap')).stdout, 'client.mjs\nlogin.mjs\nmctap.mjs\npackage.json');
+  assert.equal((await shell('ls .local/share/mctap')).stdout, 'client.mjs\nlogin.mjs\nmctap.mjs\npackage.json\nstats.mjs');
 });
 
 test('pins every installed file to the requested release', async () => {
-  const { code, stderr } = await install(`v${version}`, `export XDG_DATA_HOME="$HOME/data ' \\$HOME"`);
+  const { code, stderr } = await install('v1.2.3', `export XDG_DATA_HOME="$HOME/data ' \\$HOME"`);
   assert.equal(code, 0, stderr);
-  assert.deepEqual(downloads, Array(4).fill(`v${version}`));
+  assert.deepEqual(downloads, Array(5).fill('v1.2.3'));
   assert.equal((await installed('mctap --version')).stdout, version);
 });
 

@@ -495,7 +495,9 @@ export function createClient(server, config, timeout, options = {}) {
     async call(tool, input) {
       if (stats) stats.calls++;
       try {
-        return await call(tool, input);
+        const result = await call(tool, input);
+        if (stats) stats.successes++;
+        return result;
       } catch (error) {
         if (stats) stats.failures++;
         throw error;

@@ -1,23 +1,27 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, statSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { text as readAll } from 'node:stream/consumers';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { measure, report } from './stats.mjs';
 import { createClient, logIn, logOut, parseJson, render, version, withoutData } from './client.mjs';
 
 const USAGE = `mctap                            list the configured servers
+mctap stats [--today | --days N] [--json]  summarize local statistics
 mctap --version                  print the installed version
 mctap <server>                   list the names of its tools
 mctap <server> TEXT              find tools by name or description, one line each
-mctap <server> <tool>            show one tool's description and arguments
+mctap <server> <tool>            show a brief signature, add --full for details
 mctap <server> <tool> JSON       call it and print the result; use '{}' for no arguments, '-' to read stdin
 mctap <server> --resources       list its resources
 mctap <server> --resources URI   print one resource
 mctap <server> --login           log in through the browser
 mctap <server> --logout          forget the login
-mctap --run FILE                 run a JavaScript file that calls tools; '-' reads it from stdin
+mctap --run FILE [JSON]          run JavaScript with mctap.args, '-' reads the script from stdin
+mctap --scripts                  list configured scripts
+mctap --script NAME [JSON]       run a configured script
 
 In a script, each server is an object with its tools as functions:
   const { items } = await tracker.list_tasks({ limit: 5 });
@@ -28,15 +32,13 @@ Use servers['my-tracker'] for a name that is not a valid variable.
 
 --timeout SECONDS   how long to wait for each response (default 60); over HTTP, 5 minutes of silence always ends it
 --save DIR          write images and other binary results to files in DIR
---brief             show short tool signatures, including exact matches
+--brief             list short signatures for all tools on a server
+--full              show full schemas for matching tools
 --fields KEYS       print selected fields of a tool result, e.g. id,title
 --retries N         retry HTTP 429 up to N times per request (default 0, maximum 5)
 --stats             print one JSON summary to stderr`;
 
 const firstSentence = (description = '') => description.trim().split(/(?<=\.)\s|\n/)[0];
-
-const toolSummary = ({ name, description, inputSchema }) =>
-  `${name}(${Object.keys(inputSchema.properties ?? {}).join(', ')})  ${firstSentence(description)}`;
 
 function signature({ name, description, inputSchema }) {
   const args = Object.entries(inputSchema.properties ?? {}).map(([key, schema]) => {
@@ -101,11 +103,28 @@ function readJson(text, what) {
 }
 
 /** The config file's servers, either under `mcpServers` as other MCP clients write it, or directly. */
-function readServers() {
+function readConfig() {
   const file = process.env.MCTAP_CONFIG;
   if (!existsSync(file)) throw new Error(`no config file at ${file}; create it, or set MCTAP_CONFIG to the path of another`);
   const config = readJson(readFileSync(file, 'utf8'), `the config file ${file} is`);
+  return config;
+}
+
+function readServers() {
+  const config = readConfig();
   return config.mcpServers ?? config;
+}
+
+function readScripts() {
+  const config = readConfig();
+  const scripts = config.mcpServers ? config.scripts ?? {} : {};
+  if (typeof scripts !== 'object' || Array.isArray(scripts)) throw new Error('scripts must be an object');
+  for (const [name, entry] of Object.entries(scripts)) {
+    if (typeof entry?.file !== 'string' || !entry.file || typeof (entry.description ?? '') !== 'string') {
+      throw new Error(`expected a script file and optional description for ${name}`);
+    }
+  }
+  return scripts;
 }
 
 // Node's fetch has this limit of its own, and no option to change it.
@@ -120,18 +139,21 @@ function findServer(server) {
   return servers[server];
 }
 
-/** The tools that match a name or text: the full definition for an exact name, otherwise a line for each match. */
-function describe(server, tools, text, brief) {
+/** Prefer an exact name over partial matches. */
+function describe(server, tools, text, full) {
   const found = tools.find(({ name }) => name === text);
   if (!found) {
     const matches = tools.filter(({ name, description = '' }) => `${name}\n${description}`.toLowerCase().includes(text.toLowerCase()));
     if (!matches.length) {
-      const target = isAddress(server) ? '<server-url>' : server;
+      const target = isAddress(server) ? '<server-url>' : server === 'stats' ? '-- stats' : server;
       throw new Error(`no tool matches "${text}"; to list the names, run: mctap ${target}`);
     }
-    return matches.map(brief ? signature : toolSummary).join('\n');
+    return matches.map(full ? tool => tool.name + '\n' + definition(tool) : signature).join(full ? '\n\n' : '\n');
   }
-  if (brief) return signature(found);
+  return full ? definition(found) : signature(found);
+}
+
+function definition(found) {
   // Not valid JSON on purpose: jq must fail here, not read the definition as if it were a result.
   return `Not called. To call it, add the arguments as JSON, or '{}' for none.
 
@@ -151,15 +173,15 @@ async function useServer(client, server, target, args, options) {
   if (args !== undefined) {
     const input = readJson(args === '-' ? await readAll(process.stdin) : args, 'the arguments are'); // before connecting, so a typo fails fast
     if (input === null || typeof input !== 'object' || Array.isArray(input)) throw new Error('the arguments must be a JSON object');
-    const names = options.fields === undefined ? undefined : fields(options.fields);
     const result = await client.call(target, input); // the exact name: a search never leads to a call
-    if (names) return JSON.stringify(select(toValue(result), names));
+    if (options.fields) return JSON.stringify(select(toValue(result), options.fields));
     const { structuredContent, content } = result;
     const text = show(content);
     return structuredContent === undefined ? text : JSON.stringify(structuredContent);
   }
+  if (target && !options.full && !options.brief && options.stats) options.stats.features.push('brief');
   const tools = await client.listTools();
-  return target ? describe(server, tools, target, options.brief) : tools.map(options.brief ? signature : tool => tool.name).join('\n');
+  return target ? describe(server, tools, target, options.full) : tools.map(options.brief ? signature : tool => tool.name).join('\n');
 }
 
 /** What a script gets from a call: the structured result if there is one, parsed JSON, plain text, or the raw parts. */
@@ -176,9 +198,15 @@ function toValue({ structuredContent, content }) {
 }
 
 /** Runs a script in this process, with every configured server available by name. */
-async function run(file, timeout, options) {
-  const url = file === '-' ? `data:text/javascript,${encodeURIComponent(await readAll(process.stdin))}` : pathToFileURL(resolve(file)).href;
-  const clients = {}; // made on first use, so a script only needs the credentials of the servers it calls
+async function run(file, timeout, options, input) {
+  const args = input === undefined ? {} : readJson(input, 'the script arguments are');
+  const source = file === '-' ? await readAll(process.stdin) : undefined;
+  if (options.stats) {
+    try { options.stats.scriptBytes = source === undefined ? statSync(file).size : Buffer.byteLength(source); }
+    catch { /* Let import report file errors as usual. */ }
+  }
+  const url = source === undefined ? pathToFileURL(resolve(file)).href : `data:text/javascript,${encodeURIComponent(source)}`;
+  const clients = Object.create(null); // made on first use, so a script only needs the credentials of the servers it calls
   const calls = [];
   let ended = false;
 
@@ -200,7 +228,19 @@ async function run(file, timeout, options) {
   });
 
   const servers = Object.fromEntries(Object.entries(readServers()).map(([name, config]) => [name, toolsOf(name, config)]));
-  if (!Object.hasOwn(servers, 'mctap')) globalThis.mctap = { each, pick: (value, keys) => select(value, fields(keys)) };
+  function used(feature) {
+    const flags = options.stats?.features;
+    if (flags && !flags.includes(feature)) flags.push(feature);
+  }
+  if (Object.hasOwn(servers, 'mctap')) {
+    if (input !== undefined) throw new Error('rename the server called mctap to use mctap.args');
+  } else {
+    globalThis.mctap = {
+      args,
+      each(...params) { used('each'); return each(...params); },
+      pick(value, keys) { used('pick'); return select(value, fields(keys)); },
+    };
+  }
   for (const [name, value] of Object.entries({ ...servers, servers })) {
     if (!(name in globalThis)) globalThis[name] = value; // a server called "fetch" is only in `servers`
   }
@@ -239,7 +279,7 @@ function fail(error, server) {
   process.exitCode = 1;
 }
 
-async function main({ values: options, positionals: [server, target, args, ...extra] }) {
+async function main({ tokens, values: options, positionals: [server, target, args, ...extra] }) {
   if (options.help) return USAGE;
   if (options.version) return version;
   if (extra.length) throw new Error('too many arguments; put the JSON in single quotes');
@@ -247,13 +287,44 @@ async function main({ values: options, positionals: [server, target, args, ...ex
   if (!(timeout > 0 && timeout <= 86_400_000)) throw new Error('--timeout must be a number of seconds, up to 86400');
   if (!/^[0-5]$/.test(options.retries)) throw new Error('--retries must be an integer from 0 to 5');
   options.retries = Number(options.retries);
-  if (options.stats) options.stats = measure();
-  if (options.run !== undefined) {
-    if (Object.keys(options).some(name => !['run', 'timeout', 'stats', 'retries'].includes(name)) || server) throw new Error('--run only combines with --timeout, --stats and --retries');
-    return run(options.run, timeout, options);
+  const reportFlags = options.today || options.days !== undefined || options.json;
+  const serverFlags = options.brief || options.resources || options.login || options.logout || options.full;
+  const first = tokens.find(t => t.kind === 'positional' || t.kind === 'option-terminator');
+  if (server === 'stats' && first?.kind === 'positional' && (reportFlags || (!serverFlags && target === undefined))) {
+    if (target !== undefined || Object.keys(options).some(k => !['today', 'days', 'json', 'timeout', 'retries'].includes(k))) {
+      throw new Error('use stats with --today, --days or --json');
+    }
+    return report(options);
   }
-  if (options.brief && (!server || args !== undefined || options.resources || options.login || options.logout)) throw new Error('--brief only applies to tool discovery');
+  if (reportFlags) throw new Error('--today, --days and --json require stats');
+  function startMeasurement() {
+    if (options.stats || process.env.MCTAP_STATS === '1') options.stats = measure(options, args !== undefined);
+  }
+  if (options.scripts) {
+    if (server !== undefined || Object.keys(options).some(k => !['scripts', 'stats', 'timeout', 'retries'].includes(k))) throw new Error('use --scripts alone');
+    startMeasurement();
+    return Object.entries(readScripts()).map(([name, entry]) => [name, entry.description].filter(Boolean).join('  ')).join('\n');
+  }
+  if (options.run !== undefined || options.script !== undefined) {
+    if (options.run !== undefined && options.script !== undefined) throw new Error('choose --script or --run');
+    if (target !== undefined || Object.keys(options).some(k => !['script', 'run', 'timeout', 'stats', 'retries'].includes(k))) {
+      throw new Error('scripts take one optional JSON argument and support --timeout, --stats and --retries');
+    }
+    startMeasurement();
+    let file = options.run;
+    if (options.script !== undefined) {
+      const scripts = readScripts();
+      if (!Object.hasOwn(scripts, options.script)) throw new Error('unknown script. Run mctap --scripts to list names');
+      file = resolve(dirname(process.env.MCTAP_CONFIG), scripts[options.script].file);
+    }
+    return run(file, timeout, options, server);
+  }
+  if (options.brief && options.full) throw new Error('choose --brief or --full');
+  if ((options.brief || options.full) && (!server || args !== undefined || options.resources || options.login || options.logout)) throw new Error('--brief and --full only apply to tool discovery');
+  if (options.full && !target) throw new Error('--full requires a tool name or search term');
   if (options.fields !== undefined && (args === undefined || options.resources || options.save || options.login || options.logout)) throw new Error('--fields requires a tool call without --save');
+  if (options.fields !== undefined) options.fields = fields(options.fields);
+  startMeasurement();
   if (!server) return Object.keys(readServers()).join('\n');
 
   const config = findServer(server);
@@ -271,18 +342,6 @@ async function main({ values: options, positionals: [server, target, args, ...ex
   }
 }
 
-function measure() {
-  const start = performance.now();
-  const stats = { calls: 0, failures: 0, requests: 0, authRetries: 0, rateRetries: 0, replyBytes: 0, stdoutBytes: 0 };
-  const write = process.stdout.write;
-  process.stdout.write = function (chunk, ...args) {
-    stats.stdoutBytes += Buffer.byteLength(chunk, typeof args[0] === 'string' ? args[0] : undefined);
-    return write.call(this, chunk, ...args);
-  };
-  process.once('exit', code => console.error(JSON.stringify({ ...stats, code, durationMs: Math.round(performance.now() - start) })));
-  return stats;
-}
-
 // Exiting this way also kills local servers that are still running.
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => process.exit(1));
 
@@ -293,6 +352,7 @@ let command;
 try {
   command = parseArgs({
     allowPositionals: true,
+    tokens: true,
     options: {
       help: { type: 'boolean', short: 'h' },
       version: { type: 'boolean' },
@@ -302,14 +362,20 @@ try {
       login: { type: 'boolean' },
       logout: { type: 'boolean' },
       run: { type: 'string' },
+      scripts: { type: 'boolean' },
+      script: { type: 'string' },
+      full: { type: 'boolean' },
       brief: { type: 'boolean' },
       fields: { type: 'string' },
       retries: { type: 'string', default: '0' },
       stats: { type: 'boolean' },
+      today: { type: 'boolean' },
+      days: { type: 'string' },
+      json: { type: 'boolean' },
     },
   });
   const output = await main(command);
   if (output !== undefined) console.log(output);
 } catch (error) {
-  fail(error, command?.positionals[0]);
+  fail(error, command && command.values.run === undefined && command.values.script === undefined ? command.positionals[0] : undefined);
 }

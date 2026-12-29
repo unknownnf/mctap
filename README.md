@@ -18,7 +18,7 @@ mctap runs on Node.js 22 or newer with **no npm dependencies**. It supports Linu
 
 With Code Mode, an agent writes a script that calls tools and processes their results locally. The agent can use the final answer without reading every intermediate result.
 
-- **Progressive tool discovery.** Search by name or description with `mctap tracker task --brief`. Request the full schema only when you need more detail.
+- **Progressive tool discovery.** Search by name or description with `mctap tracker task`. Request the full schema only when you need more detail.
 - **Programmatic tool calling.** Use `mctap --run` to call tools as JavaScript functions, such as `await tracker.get_task({ id: 42 })`.
 - **Multi-call orchestration.** Pass results from one call to the next or use `mctap.each` to process a batch in order. Each server connection stays open for the duration of the script.
 - **Result filtering.** Select fields with `--fields` on the command line or `mctap.pick` in a script to keep unnecessary data out of the agent's context.
@@ -53,7 +53,7 @@ ln -s "$PWD/mctap.mjs" ~/.local/bin/mctap
 
 ### Uninstall
 
-If you use browser logins, run `mctap <server> --logout` for each server and config first. To remove all saved logins across projects, delete `~/.local/state/mctap` or `$XDG_STATE_HOME/mctap` if set. Deleting a local login does not revoke the token on the server.
+If you use browser logins, run `mctap <server> --logout` for each server and config first. To remove all saved logins across projects, delete `~/.local/state/mctap` or `$XDG_STATE_HOME/mctap` if set. Removing this folder also clears local statistics. Deleting a local login does not revoke the token on the server.
 
 Remove the launcher at `~/.local/bin/mctap`. If you used the installer, also remove `~/.local/share/mctap` or `$XDG_DATA_HOME/mctap` if set. Keep any config files you still use with other clients.
 
@@ -73,8 +73,8 @@ Save this example as `.mctap.json` and replace the URL with your server's MCP en
 export MCTAP_CONFIG="$PWD/.mctap.json"
 mctap                              # check that tracker is listed
 mctap tracker                      # list the server's tools
-mctap tracker task --brief         # search for task tools
-mctap tracker get_task             # inspect the arguments
+mctap tracker task                 # search for task tools
+mctap tracker get_task --full      # inspect the full schema
 mctap tracker get_task '{"id":42}' --fields id,title
 ```
 
@@ -83,6 +83,8 @@ Tool names and arguments depend on the server. An exact tool name alone describe
 ## Token usage
 
 ### Finding open tasks with mctap
+
+These measurements use v0.1.0, when exact lookups returned full definitions by default.
 
 In this example, each approach looks up two tool definitions, lists five task IDs and fetches each task from a mock server. The script prints only the IDs and titles of the three open tasks.
 
@@ -96,7 +98,7 @@ The estimates use `o200k_base` and include discovery, commands, JavaScript and o
 
 ### Output size
 
-| Example | Default output | Filtered output | Reduction |
+| Example | Full output | Filtered output | Reduction |
 |---|---:|---:|---:|
 | Tool definition with `--brief` | 321 bytes | 91 bytes | 72% |
 | Task with `--fields id,title` | 257 bytes | 37 bytes | 86% |
@@ -111,10 +113,11 @@ The estimates use `o200k_base` and include discovery, commands, JavaScript and o
 Use `mctap` in the shell to access configured MCP servers.
 
 - Run `mctap` to list available servers.
-- Use `mctap <server> <keyword> --brief` to find tools.
-- Read the full definition with `mctap <server> <tool>` only when needed.
+- Use `mctap <server> <keyword>` to find tools.
+- Read the full definition with `mctap <server> <tool> --full` only when needed.
 - Call tools with `mctap <server> <tool> '<json>'`. Use `'{}'` for no arguments.
 - Use `--fields` to return only the fields you need.
+- Check `mctap --scripts` for reusable workflows. Review a script before running it with `mctap --script <name> '<json>'`.
 - For related calls or nested results, use `mctap --run -` with JavaScript.
 - Use `mctap.pick` to select fields and `mctap.each` for sequential batches.
 - Use `--retries 2` only for operations safe to repeat.
@@ -131,7 +134,7 @@ Start with names and request more detail as needed.
 
 1. `mctap tracker` lists the tool names and nothing else.
 2. `mctap tracker task` finds the tools with "task" in their name or description, ignoring case. It prints each one's arguments and a one-line summary.
-3. `mctap tracker list_tasks` describes one tool in full, including what it returns if the server says so. This needs its exact name, otherwise it is a search.
+3. `mctap tracker list_tasks` shows the signature. Add `--full` for the description, argument schema and any output schema.
 4. `mctap tracker list_tasks '{"limit":5}'` calls it.
 
 For a single object or an array of objects, select top-level fields directly.
@@ -169,6 +172,35 @@ EOF
 - Each server connects on first use and stays connected until the script ends, so a local server such as a browser keeps its state between calls.
 - Use `await` on everything. The servers disconnect once the script and its calls are done, so a call made later, for example from a timer, fails.
 - Scripts run with your Node.js permissions. Use a file for relative imports such as `./helpers.mjs`. Scripts read from stdin have no base directory for imports. See [Safety](#safety).
+
+### Reuse a script
+
+Save this as `read.mjs` next to your config. The optional JSON argument becomes `mctap.args` and defaults to `{}`. This also works with `--run -`. If a server uses the name `mctap`, rename it before passing arguments.
+
+```js
+const task = await tracker.get_task(mctap.args);
+console.log(JSON.stringify(mctap.pick(task, 'id,title')));
+```
+
+Run it by path with `mctap --run ./read.mjs '{"id":42}'`. To give it a name, add a `scripts` object alongside `mcpServers` in your config. File paths in this map are relative to the config. Descriptions are optional.
+
+```json
+{
+  "mcpServers": {
+    "tracker": { "url": "https://tracker.example.com/mcp" }
+  },
+  "scripts": {
+    "read": { "file": "read.mjs", "description": "Show a task ID and title" }
+  }
+}
+```
+
+```sh
+mctap --scripts
+mctap --script read '{"id":42}'
+```
+
+Listing scripts doesn't run them. Review the file and its imports before running a named script. It has the same access as `--run`.
 
 ### Select fields and resume loops
 
@@ -272,6 +304,24 @@ The browser must run on the same machine as mctap. Over SSH, set `callbackPort` 
 
 Logins are saved in `~/.local/state/mctap`, or under `XDG_STATE_HOME`. Only your user can read the files, but they are **not encrypted**. On Windows, that protection comes from your user folder's own permissions. Each config file has its own logins, so two projects can use different accounts on the same server. If you move or copy a config file, log in again.
 
+## Local statistics
+
+Set `MCTAP_STATS=1` in the shell that runs mctap to record usage locally. Collection is off by default. It leaves normal command output unchanged. Use `--stats` for a single JSON summary on stderr with or without collection.
+
+```sh
+export MCTAP_STATS=1
+mctap stats
+mctap stats --today
+mctap stats --days 7 --json
+unset MCTAP_STATS
+```
+
+Reports cover up to 30 local calendar days including today. JSON includes totals by mode and invocation counts by feature. Reports, help and version checks don't record themselves. For a server named `stats`, use `mctap -- stats` to list its tools.
+
+One script can make many tool calls. A failed script can have successful calls. Retries count separately. Reply bytes include protocol messages, while stdout bytes count what mctap prints before shell filters. Script bytes measure the entry file or stdin, excluding arguments and imports. A reused file can be large even when the command is short. These numbers can't tell you how many tokens a model generated or what you paid.
+
+Each daily JSONL file contains timestamps, modes, feature flags, counters, byte sizes, exit codes and durations. Records omit server and tool names, paths, arguments, script text, credentials and response content. Nothing is uploaded. Older files expire on the next recorded invocation. To clear history, remove only `~/.local/state/mctap/stats` or `$XDG_STATE_HOME/mctap/stats` if set. If storage is unavailable, commands still run and records may be missing.
+
 ## CLI reference
 
 Run `mctap --help` for the full command syntax.
@@ -280,8 +330,8 @@ Run `mctap --help` for the full command syntax.
 mctap                                 # list the configured servers
 mctap tracker                         # list the names of its tools
 mctap tracker task                    # find tools by name or description
-mctap tracker list_tasks --brief      # short signature, ? marks optional arguments
-mctap tracker list_tasks              # show one tool's description and arguments
+mctap tracker --brief                 # short signatures, ? marks optional arguments
+mctap tracker list_tasks --full       # show the full definition
 mctap tracker get_task '{"id":42}' --fields id,title
 mctap tracker add_note - < note.json  # read the arguments from stdin
 mctap tracker --resources             # list its resources
@@ -294,10 +344,11 @@ mctap --run report.mjs                # run a script that calls many tools
 
 - `--timeout SECONDS` sets how long to wait for each response. The default is 60. Over HTTP, a server that sends nothing for 5 minutes is always given up on, because Node's `fetch` has that limit.
 - `--save DIR` works with a single command, not a script. It writes images and other binary results to files in `DIR` and shows their paths. By default the CLI shows their size. Scripts and explicit field selection can return the binary data as base64.
-- `--brief` shows short signatures for a tool, a search or a whole server. Omit it for the complete schema of an exact match.
+- `--brief` shows signatures for all tools on a server. Searches and exact lookups now use this format by default.
+- `--full` shows complete definitions for an exact name or search. If you parsed detailed output from v0.1.0, add this flag.
 - `--fields KEYS` selects comma-separated fields from one tool result. It cannot be combined with `--save`.
 - `--retries N` permits up to N extra attempts per request (0 by default, maximum 5). HTTP 429 responses and tool errors that explicitly report HTTP 429 share that limit. The client honors Retry-After seconds, or dates in HTTP headers, otherwise waits 1, 2, 4, 8 and 16 seconds. A wait longer than `--timeout` stops the request. Use retries for reads or operations safe to repeat. A retry repeats only the affected request. Timeouts and successful results never trigger a retry.
-- `--stats` writes one JSON summary to stderr at exit. It counts logical tool calls and failures, JSON-RPC requests with IDs (including discovery), authentication and rate-limit retries, serialized reply bytes, bytes written through Node's stdout stream, exit code and elapsed milliseconds. HTTP retries share a request ID. Reply size excludes transport framing. For HTTP errors that mctap converts to JSON, it counts the resulting error object. These sizes precede downstream filters and do not measure context tokens or billing. The summary contains no names, arguments, credentials or result text. Ordinary errors and script diagnostics still go to stderr.
+- `--stats` writes one JSON summary to stderr at exit. It includes a timestamp, mode, feature flags and script size. It counts logical tool calls, successes and failures, JSON-RPC requests with IDs (including discovery), authentication and rate-limit retries, serialized reply bytes, bytes written through Node's stdout stream, exit code and elapsed milliseconds. HTTP retries share a request ID. Reply size excludes transport framing. For HTTP errors that mctap converts to JSON, it counts the resulting error object. These sizes precede downstream filters and do not measure context tokens or billing. The summary contains no names, arguments, credentials or result text. Ordinary errors and script diagnostics still go to stderr.
 
 Tool definitions are never stored. mctap asks the server for them each time, so adding a server only takes its URL and credentials, or the command that starts it.
 

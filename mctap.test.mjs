@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -200,9 +200,9 @@ test('lists servers, then tool names from every page', async () => {
 });
 
 test('finds tools by part of their name or description, ignoring case', async () => {
-  assert.equal((await mctap(['demo', 'ECH'])).stdout, 'echo(a, b)  Echo it.');
-  assert.equal((await mctap(['demo', 'more TEXT'])).stdout, 'echo(a, b)  Echo it.');
-  assert.equal((await mctap(['demo', 'o'])).stdout, 'echo(a, b)  Echo it.\nsecond()  Second tool.');
+  assert.equal((await mctap(['demo', 'ECH'])).stdout, 'echo(a?, b?)  Echo it.');
+  assert.equal((await mctap(['demo', 'more TEXT'])).stdout, 'echo(a?, b?)  Echo it.');
+  assert.equal((await mctap(['demo', 'o'])).stdout, 'echo(a?, b?)  Echo it.\nsecond()  Second tool.');
   assert.deepEqual(await mctap(['demo', 'nothing']),
     { code: 1, stdout: '', stderr: 'mctap demo: no tool matches "nothing"; to list the names, run: mctap demo' });
 });
@@ -213,11 +213,13 @@ test('never turns a partial name into a call', async () => {
 });
 
 test('brief discovery and projections leave calls explicit', async () => {
+  assert.equal((await mctap(['demo', 'echo'])).stdout, 'echo(a?, b?)  Echo it.');
+  assert.match((await mctap(['demo', 'ECH', '--full'])).stdout, /Arguments:/);
+  assert.equal((await mctap(['demo', 'echo', '--brief', '--full'])).code, 1);
+  assert.equal((await mctap(['demo', 'echo', '{}', '--full'])).code, 1);
   assert.equal((await mctap(['demo', 'echo', '--brief'])).stdout, 'echo(a?, b?)  Echo it.');
   assert.ok(!seen.some(r => r.method === 'tools/call'));
   assert.equal((await mctap(['demo', 'echo', '{"a":1,"b":2}', '--fields', 'a'])).stdout, '{"a":1}');
-  assert.equal((await mctap(['demo', 'echo', '{}', '--fields', 'a,'])).code, 1);
-  assert.equal(seen.length, 0);
 });
 
 test('a rotated credential recovers a 401 while a fixed credential fails once', async () => {
@@ -277,7 +279,7 @@ test('only the limited request retries and stats exclude payloads', async () => 
 });
 
 test('shows one tool without calling it, in a form jq rejects', async () => {
-  const { stdout } = await mctap(['demo', 'echo']);
+  const { stdout } = await mctap(['demo', 'echo', '--full']);
   assert.match(stdout, /^Not called\.[^]*Echo it\. More text\.[^]*"properties"/);
   assert.throws(() => JSON.parse(stdout));
   assert.ok(!seen.some(({ method }) => method === 'tools/call'));
@@ -332,7 +334,7 @@ test('reads arguments from stdin', async () => {
 
 test('hides tools the config does not allow, and refuses to call them before connecting', async () => {
   assert.equal((await withStandard(['only'])).stdout, 'query');
-  assert.equal((await withStandard(['only', 'QUE'])).stdout, 'query(region)  query.');
+  assert.equal((await withStandard(['only', 'QUE'])).stdout, 'query(region?)  query.');
   assert.match((await withStandard(['modern', 'hidden'])).stderr, /no tool matches/);
   for (const args of [['modern', 'hidden', '{}'], ['only', 'ask', '{}'], ['typo', 'query', '{}']]) {
     assert.equal((await withStandard(args)).code, 1);
@@ -360,7 +362,7 @@ test('leaves binary data out unless it is saved', async () => {
 });
 
 test('describes what a tool returns', async () => {
-  assert.match((await withStandard(['modern', 'query'])).stdout, /Returns: [^]*"Answer"/);
+  assert.match((await withStandard(['modern', 'query', '--full'])).stdout, /Returns: [^]*"Answer"/);
 });
 
 test('keeps credentials out of errors about the config', async () => {
@@ -596,4 +598,57 @@ test('finishes a main() that the script does not wait for', async () => {
 test('does not call a tool when JavaScript inspects a server', async () => {
   await script('JSON.stringify(fallback); try { String(fallback); } catch {}');
   assert.equal(seen.length, 0);
+});
+
+test('named, file and stdin scripts share JSON arguments and keep config secrets out of reports', async () => {
+  const home = join(dir, 'metrics');
+  const env = { XDG_STATE_HOME: home, MCTAP_CONFIG: join(dir, 'scripts.json'), MCTAP_STATS: '1' };
+  const path = join(dir, 'private.mjs');
+  const code = `await mctap.each([mctap.args], async args => {
+    console.log(JSON.stringify(mctap.pick(await demo.echo(args), 'privateId')));
+  });`;
+  writeFileSync(path, code);
+  writeFileSync(env.MCTAP_CONFIG, JSON.stringify({
+    mcpServers: { demo: { url: base }, stats: { url: base } },
+    scripts: { lookup: { file: 'private.mjs', description: 'Read one' } },
+  }));
+  const off = { ...env, MCTAP_STATS: '0' };
+  assert.equal((await mctap(['--scripts'], off)).stdout, 'lookup  Read one');
+  assert.equal((await mctap(['--', 'stats'], off)).stdout, 'echo\nsecond');
+  assert.match((await mctap(['stats', '--brief'], off)).stdout, /^echo\(/);
+  assert.equal((await mctap(['demo', 'echo', '--brief', '--full'], env)).code, 1);
+  assert.equal((await mctap(['demo', 'echo', '{}', '--fields', 'a,'], env)).code, 1);
+  assert.equal(seen.length, 0);
+  assert.match((await mctap(['stats', '--json', '--brief'], env)).stderr, /use stats with/);
+  assert.equal((await mctap(['--script', 'constructor'], off)).code, 1);
+  assert.equal(JSON.parse((await mctap(['--json', 'stats'], env)).stdout).invocations, 0);
+  const input = '{"privateId":9007199254740993}';
+  for (const args of [['--script', 'lookup'], ['--run', path], ['--run', '-']]) {
+    assert.deepEqual(await mctap([...args, input], env, args[1] === '-' ? code : ''), { code: 0, stdout: input, stderr: '' });
+  }
+  assert.equal((await mctap(['demo', 'broken', '{}'], env)).code, 1);
+  const folder = join(home, 'mctap', 'stats');
+  const [file] = readdirSync(folder);
+  const records = readFileSync(join(folder, file), 'utf8');
+  assert.doesNotMatch(records, /private|lookup|9007199254740993|demo|echo|broken|http|it broke/);
+  writeFileSync(join(folder, '2000-01-01.jsonl'), records);
+  writeFileSync(join(folder, file), records + 'incomplete');
+  await mctap(['demo', 'echo'], env);
+  assert.deepEqual(readdirSync(folder), [file]);
+  const report = JSON.parse((await mctap(['stats', '--today', '--json'], env)).stdout);
+  assert.deepEqual([report.invocations, report.calls, report.successes, report.failures, report.failedInvocations, report.skipped], [5, 4, 3, 1, 1, 1]);
+  assert.equal(report.scriptBytes, 3 * Buffer.byteLength(code));
+  assert.deepEqual([report.features.each, report.features.pick, report.features.brief], [3, 3, 1]);
+  assert.deepEqual(Object.keys(report.modes).sort(), ['direct', 'discovery', 'file', 'inline', 'named']);
+  assert.match((await mctap(['stats', '--days', '7'], env)).stdout, /5 invocations/);
+  assert.equal((await mctap(['stats', '--days', '0'], env)).code, 1);
+  assert.equal((await mctap(['stats', '--today', '--days', '7'], env)).code, 1);
+});
+
+test('statistics storage failures do not change the result of a call', async () => {
+  const args = ['--run', join(dir, 'missing.mjs')];
+  assert.deepEqual(await mctap(args, { MCTAP_STATS: '1', XDG_STATE_HOME: config }), await mctap(args, { MCTAP_STATS: '0' }));
+  const result = await mctap(['demo', 'echo', '{}'], { TEST_TOKEN: 'secret', XDG_STATE_HOME: config, MCTAP_STATS: '1' });
+  assert.deepEqual(result, { code: 0, stdout: '{}', stderr: '' });
+  assert.equal(seen.filter(r => r.method === 'tools/call').length, 1);
 });

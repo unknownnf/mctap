@@ -23,7 +23,8 @@ main() {
   mkdir -p "$lib" "$bin"
   new=$(mktemp -d "$lib/new.XXXXXX")
   trap 'rm -rf "$new"' EXIT
-  for file in mctap.mjs client.mjs login.mjs package.json; do
+  for file in mctap.mjs client.mjs login.mjs stats.mjs package.json; do
+    if [ "$ref" = v0.1.0 ] && [ "$file" = stats.mjs ]; then continue; fi
     curl -fsSL "$from/$file" > "$new/$file"
   done
   chmod 755 "$new/mctap.mjs"
