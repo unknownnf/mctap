@@ -1,6 +1,6 @@
 {
   "name": "mctap",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Call MCP servers from the shell",
   "private": true,
   "license": "MIT",

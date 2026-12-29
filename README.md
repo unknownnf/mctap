@@ -38,7 +38,7 @@ This installs the latest code from `main`. Run it again to update. Check the ins
 To install a [published release](https://github.com/unknownnf/mctap/tags), use the same tag for the installer and the files it downloads.
 
 ```sh
-tag=v0.1.0
+tag=v0.2.0
 curl -fsSL "https://raw.githubusercontent.com/unknownnf/mctap/$tag/install.sh" | sh -s -- "$tag"
 ```
 
