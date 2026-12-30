@@ -1,4 +1,5 @@
 // Connects to MCP servers: over HTTP or by running them, with the current protocol or the older handshake.
+import { classify } from './stats.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -447,10 +448,21 @@ export function createClient(server, config, timeout, options = {}) {
     await handshake();
   }
 
+  const rpcCategory = error => error.rpc?.code === -32602 ? 'arguments' : 'server';
+
   async function request(...message) {
     // A failed connection is forgotten, so a script can try again.
-    await (connection ??= connect().catch(error => { connection = undefined; throw error; }));
-    return exchange(...message);
+    try {
+      await (connection ??= connect().catch(error => {
+        connection = undefined;
+        throw classify(stats, error, 'server');
+      }));
+      return await exchange(...message);
+    } catch (error) {
+      // Tool calls may still recover from a header mismatch in call().
+      if (message[0] !== 'tools/call') classify(stats, error, rpcCategory(error));
+      throw error;
+    }
   }
 
   /** Every item of a paged list; `kind` is 'tools' or 'resources'. */
@@ -462,7 +474,9 @@ export function createClient(server, config, timeout, options = {}) {
       const page = await request(`${kind}/list`, cursor ? { cursor } : {});
       items.push(...page[kind]);
       cursor = page.nextCursor;
-      if (cursor && (typeof cursor !== 'string' || cursors.has(cursor))) throw new Error(`${kind}/list returned an invalid or repeated cursor`);
+      if (cursor && (typeof cursor !== 'string' || cursors.has(cursor))) {
+        throw classify(stats, new Error(`${kind}/list returned an invalid or repeated cursor`), 'server');
+      }
       if (cursor) cursors.add(cursor);
     } while (cursor);
     return items;
@@ -500,7 +514,7 @@ export function createClient(server, config, timeout, options = {}) {
         return result;
       } catch (error) {
         if (stats) stats.failures++;
-        throw error;
+        throw classify(stats, error, rpcCategory(error));
       }
     },
     close,

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 const statsDirectory = () => join(process.env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'mctap', 'stats');
 const retention = 30;
 const counters = ['calls', 'successes', 'failures', 'requests', 'authRetries', 'rateRetries', 'replyBytes', 'stdoutBytes', 'scriptBytes'];
+const categories = ['javascript', 'server', 'arguments', 'other'];
 const features = ['brief', 'full', 'fields', 'retries', 'pick', 'each'];
 const modes = ['direct', 'discovery', 'resources', 'login', 'inline', 'file', 'named'];
 const zeros = keys => Object.fromEntries(keys.map(key => [key, 0]));
@@ -45,17 +46,68 @@ function mode(options, call) {
   return call ? 'direct' : 'discovery';
 }
 
-export function measure(options, call) {
+const origins = new WeakMap();
+
+// Preserve the originating category through script and batch error wrappers.
+export function classify(stats, error, fallback) {
+  if (!stats) return error;
+  let kind = fallback;
+  const seen = new Set();
+  for (let cause = error; cause && !seen.has(cause); cause = cause.cause) {
+    if (origins.has(cause)) {
+      kind = origins.get(cause);
+      break;
+    }
+    seen.add(cause);
+  }
+  if (error instanceof Error) origins.set(error, kind);
+  recordError(stats, kind);
+  return error;
+}
+
+// Count each category at most once per invocation, even for caught exceptions.
+function recordError(stats, kind) {
+  if (stats && categories.includes(kind) && !stats.errors.includes(kind)) stats.errors.push(kind);
+}
+
+export function measure(options, call, limit = Infinity) {
   const start = performance.now();
   const persist = process.env.MCTAP_STATS === '1';
   const print = options.stats;
-  const stats = { ...zeros(counters), mode: mode(options, call), features: features.filter(k => Boolean(options[k])) };
-  const write = process.stdout.write;
+  const stats = { ...zeros(counters), omittedBytes: 0, errors: [], mode: mode(options, call), features: features.filter(k => Boolean(options[k])) };
+  const { write, end, setDefaultEncoding } = process.stdout;
+  let defaultEncoding = 'utf8';
+  process.stdout.setDefaultEncoding = function (encoding) {
+    const result = setDefaultEncoding.call(this, encoding);
+    defaultEncoding = encoding;
+    return result;
+  };
+
+  // Drop whole writes to avoid splitting a character or a JSON line.
+  function fits(chunk, encoding) {
+    const size = Buffer.byteLength(chunk, typeof encoding === 'string' && encoding ? encoding : defaultEncoding);
+    if (!stats.omittedBytes && stats.stdoutBytes + size <= limit) {
+      stats.stdoutBytes += size;
+      return true;
+    }
+    if (!stats.omittedBytes) console.error(`mctap: stdout limit of ${limit} bytes exceeded. Further output suppressed. Calls continue.`);
+    stats.omittedBytes += size;
+    return false;
+  }
+
   process.stdout.write = function (chunk, ...args) {
-    stats.stdoutBytes += Buffer.byteLength(chunk, typeof args[0] === 'string' ? args[0] : undefined);
-    return write.call(this, chunk, ...args);
+    if (fits(chunk, args[0])) return write.call(this, chunk, ...args);
+    const callback = args.at(-1);
+    if (typeof callback === 'function') process.nextTick(callback);
+    return true;
+  };
+  process.stdout.end = function (chunk, ...args) {
+    if (chunk == null || typeof chunk === 'function' || fits(chunk, args[0])) return end.call(this, chunk, ...args);
+    const callback = args.at(-1);
+    return end.call(this, typeof callback === 'function' ? callback : undefined);
   };
   process.once('exit', code => {
+    if (code && !stats.errors.length) recordError(stats, 'other');
     const row = { ...stats, timestamp: new Date().toISOString(), code, durationMs: Math.round(performance.now() - start) };
     if (print) console.error(JSON.stringify(row));
     if (persist) {
@@ -66,12 +118,14 @@ export function measure(options, call) {
 }
 
 function totals() {
-  return { invocations: 0, failedInvocations: 0, ...zeros(counters), durationMs: 0 };
+  return { invocations: 0, failedInvocations: 0, omittedBytes: 0, errors: zeros(categories), ...zeros(counters), durationMs: 0 };
 }
 
 function add(total, row) {
   total.invocations++;
   if (row.code !== 0) total.failedInvocations++;
+  total.omittedBytes += row.omittedBytes ?? 0;
+  for (const kind of categories) if (row.errors?.includes(kind)) total.errors[kind]++;
   for (const key of [...counters, 'durationMs']) total[key] += row[key];
 }
 
@@ -92,7 +146,9 @@ export function report({ today, days, json }) {
       if (!line) continue;
       let row;
       try { row = JSON.parse(line); } catch { /* skip partial records */ }
-      if (!modes.includes(row?.mode) || !Array.isArray(row.features) ||
+      if ((row?.omittedBytes !== undefined && (!Number.isSafeInteger(row.omittedBytes) || row.omittedBytes < 0)) ||
+          (row?.errors !== undefined && !Array.isArray(row.errors)) ||
+          !modes.includes(row?.mode) || !Array.isArray(row.features) ||
           ![...counters, 'durationMs', 'code'].every(k => Number.isSafeInteger(row[k]) && row[k] >= 0) || row.failures + row.successes > row.calls) {
         result.skipped++;
         continue;
@@ -108,6 +164,8 @@ export function report({ today, days, json }) {
     `Tool calls: ${result.calls}, ${result.successes} succeeded, ${result.failures} failed`,
     `Requests: ${result.requests}, auth retries: ${result.authRetries}, rate retries: ${result.rateRetries}`,
     `Bytes: ${result.replyBytes} replies, ${result.stdoutBytes} stdout, ${result.scriptBytes} scripts`,
+    `Output omitted: ${result.omittedBytes} bytes`,
+    `Invocations with errors: ${categories.map(k => k + ' ' + result.errors[k]).join(', ')}`,
     `Duration: ${result.durationMs} ms`,
     ...Object.entries(result.modes).map(([name, v]) => `${name}: ${v.invocations} invocations, ${v.calls} calls`),
     ...features.filter(k => result.features[k]).map(k => `${k}: ${result.features[k]}`),

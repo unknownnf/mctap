@@ -21,7 +21,7 @@ const results = {
   'tools/list': ({ cursor }) => cursor
     ? { tools: [{ name: 'second', description: 'Second tool.', inputSchema: {} }] }
     : { tools: [{ name: 'echo', description: 'Echo it. More text.', inputSchema: { properties: { a: {}, b: {} } } }], nextCursor: 'p2' },
-  'tools/call': ({ name, arguments: input }) => name === 'echo'
+  'tools/call': ({ name, arguments: input }) => ['echo', 'lookup'].includes(name)
     ? { content: [{ type: 'text', text: 'ignored' }], structuredContent: input }
     : { isError: true, content: [{ type: 'text', text: 'it broke' }] },
 };
@@ -77,10 +77,18 @@ const fake = createServer(async (req, res) => {
   if (req.url === '/slow') return; // never answers
   if (req.url === '/flaky' && seen.length === 1) return req.socket.destroy(); // only the first connection fails
   if (req.url.startsWith('/denied')) return res.writeHead(401).end('token expired');
+  if (body.method === 'tools/call' && body.params.name === 'plain') {
+    return res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'Created' }] } }));
+  }
   if (body.method === 'tools/call' && body.params.name === 'fetch') {
     const metadata = '{"document":{"id":12345678901234567891,"title":"Title","url":"link"},"breadcrumb":[]}';
     const content = [metadata, '# Markdown body'].map(text => ({ type: 'text', text }));
     return res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content } }));
+  }
+  if ((body.method === 'tools/call' && body.params.name === 'invalidParams') ||
+      (body.method === 'initialize' && req.url === '/bad-init') ||
+      (body.method === 'resources/read' && body.params.uri === 'invalid')) {
+    return res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32602, message: 'private argument' } }));
   }
   if (req.url === '/embedded' && body.method === 'tools/call') {
     const count = seen.filter(r => r.method === 'tools/call').length;
@@ -379,7 +387,8 @@ test('treats a direct URL as literal text', async () => {
 });
 
 test('stops when pagination returns to an earlier cursor', async () => {
-  const result = await mctap([`${base}/cycle`]);
+  const result = await mctap([`${base}/cycle`, '--stats']);
+  assert.deepEqual(JSON.parse(result.stderr.split('\n').at(-1)).errors, ['server']);
   assert.match(result.stderr, /repeated cursor/);
   assert.equal(seen.filter(r => r.method === 'tools/list').length, 3);
 });
@@ -651,4 +660,82 @@ test('statistics storage failures do not change the result of a call', async () 
   const result = await mctap(['demo', 'echo', '{}'], { TEST_TOKEN: 'secret', XDG_STATE_HOME: config, MCTAP_STATS: '1' });
   assert.deepEqual(result, { code: 0, stdout: '{}', stderr: '' });
   assert.equal(seen.filter(r => r.method === 'tools/call').length, 1);
+});
+
+test('limits whole stdout writes after selection without stopping calls', async () => {
+  const env = { TEST_TOKEN: 'secret', MCTAP_MAX_BYTES: '1' };
+  const args = ['demo', 'echo', '{"id":"é","extra":42}', '--fields', 'id'];
+  const size = Buffer.byteLength('{"id":"é"}\n');
+  assert.deepEqual(await mctap([...args, '--max-bytes', String(size)], env), { code: 0, stdout: '{"id":"é"}', stderr: '' });
+  const limited = await mctap(args, env);
+  assert.equal(limited.stdout, '');
+  assert.equal(limited.code, 0);
+  assert.match(limited.stderr, /stdout limit/);
+  assert.equal(seen.filter(x => x.method === 'tools/call').length, 1);
+  const script = await mctap(['--run', '-', '--max-bytes', '4', '--stats'], env, `
+    console.log("é");
+    console.log("é");
+    await new Promise(resolve => process.stdout.write("x", resolve));
+    process.stdout.setDefaultEncoding('utf16le');
+    await new Promise(resolve => process.stdout.end('ab', resolve));
+    await demo.echo({});
+  `);
+  assert.equal(script.stdout, 'é');
+  const [warning, summary] = script.stderr.split('\n');
+  assert.match(warning, /stdout limit/);
+  const row = JSON.parse(summary);
+  assert.deepEqual([row.stdoutBytes, row.omittedBytes, row.successes], [3, 8, 1]);
+  assert.equal((await mctap([...args, '--max-bytes', '-1'], env)).code, 1);
+  assert.equal(seen.length, 0);
+});
+
+test('summarizes error categories without storing messages and reads older records', async () => {
+  const home = join(dir, 'errors');
+  const env = { XDG_STATE_HOME: home, MCTAP_STATS: '1', TEST_TOKEN: 'secret' };
+  const run = script => mctap(['--run', '-'], env, script);
+  assert.equal((await run('throw Error("private JS")')).code, 1);
+  assert.equal((await run('try { await demo.broken({}) } catch {}')).code, 0);
+  assert.equal((await run('try { await mctap.each([{}], item => demo.invalidParams(item)) } catch (cause) { throw Error("wrapped", {cause}) }')).code, 1);
+  for (const [args, category] of [[[`${base}/bad-init`, 'echo', '{}'], 'server'], [[base, '--resources', 'invalid'], 'arguments']]) {
+    const result = await mctap([...args, '--stats']);
+    assert.deepEqual(JSON.parse(result.stderr.split('\n').at(-1)).errors, [category]);
+  }
+  assert.equal((await mctap(['demo', 'echo', 'bad-json'], env)).code, 1);
+  assert.equal((await mctap(['demo', 'broken', '{}'], env)).code, 1);
+  assert.equal((await mctap(['demo', 'echo', '{}', '--max-bytes', '1'], env)).code, 0);
+  const folder = join(home, 'mctap', 'stats');
+  const file = join(folder, readdirSync(folder)[0]);
+  const records = readFileSync(file, 'utf8');
+  assert.doesNotMatch(records, /private|it broke|bad-json|invalidParams/);
+  const { errors, omittedBytes, ...legacy } = JSON.parse(records.split('\n')[0]);
+  writeFileSync(file, records + JSON.stringify(legacy) + '\n');
+  const report = JSON.parse((await mctap(['stats', '--json'], env)).stdout);
+  assert.deepEqual(report.errors, { javascript: 1, arguments: 2, server: 2, other: 0 });
+  assert.equal(report.modes.inline.errors.server, 1);
+  assert.deepEqual([report.invocations, report.failedInvocations, report.omittedBytes, report.skipped], [7, 5, 3, 0]);
+});
+
+test('named examples project batch results and never replay a create', async () => {
+  const env = { MCTAP_CONFIG: join(dir, 'examples.json') };
+  const scripts = Object.fromEntries(['batch', 'create-and-read'].map(name =>
+    [name, { file: join(import.meta.dirname, 'examples', name + '.mjs') }]));
+  writeFileSync(env.MCTAP_CONFIG, JSON.stringify({ mcpServers: { demo: { url: base } }, scripts }));
+  const run = (name, args) => mctap(['--script', name, JSON.stringify({ server: 'demo', ...args })], env);
+  const batch = await run('batch', { tool: 'echo', inputs: [{ id: 1 }, { id: 2, body: 'skip' }], start: 1 });
+  assert.equal(batch.stdout, '{"id":2}');
+  const stopped = await run('batch', { tool: 'broken', inputs: [{}, {}] });
+  assert.match(stopped.stderr, /index 0/);
+  const calls = () => seen.filter(x => x.method === 'tools/call').map(x => x.tool);
+  assert.deepEqual(calls(), ['broken']);
+  const projected = await run('batch', { tool: 'plain', inputs: [{}, {}] });
+  assert.match(projected.stderr, /Call succeeded.*"start":1/);
+  assert.deepEqual(calls(), ['plain']);
+  const args = { create: 'echo', read: 'lookup', input: { id: 42 } };
+  assert.equal((await run('create-and-read', args)).code, 0);
+  assert.deepEqual(calls(), ['echo', 'lookup']);
+  env.MCTAP_MAX_BYTES = '1';
+  assert.match((await run('create-and-read', { ...args, read: 'broken' })).stderr, /Retry only the read.*"id":42/);
+  assert.deepEqual(calls(), ['echo', 'broken']);
+  assert.match((await run('create-and-read', { ...args, input: {} })).stderr, /no ID/);
+  assert.deepEqual(calls(), ['echo']);
 });

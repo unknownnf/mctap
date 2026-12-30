@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { text as readAll } from 'node:stream/consumers';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { measure, report } from './stats.mjs';
+import { classify, measure, report } from './stats.mjs';
 import { createClient, logIn, logOut, parseJson, render, version, withoutData } from './client.mjs';
 
 const USAGE = `mctap                            list the configured servers
@@ -36,6 +36,7 @@ Use servers['my-tracker'] for a name that is not a valid variable.
 --full              show full schemas for matching tools
 --fields KEYS       print selected fields of a tool result, e.g. id,title
 --retries N         retry HTTP 429 up to N times per request (default 0, maximum 5)
+--max-bytes N       limit stdout to N bytes (default MCTAP_MAX_BYTES or unlimited)
 --stats             print one JSON summary to stderr`;
 
 const firstSentence = (description = '') => description.trim().split(/(?<=\.)\s|\n/)[0];
@@ -49,6 +50,7 @@ function signature({ name, description, inputSchema }) {
 }
 
 function fields(keys) {
+  if (typeof keys !== 'string') throw new Error('expected comma-separated field names');
   const names = keys.split(',').map(key => key.trim());
   if (names.includes('')) throw new Error('expected comma-separated field names');
   return names;
@@ -98,8 +100,8 @@ function save(part, index, folder) {
 }
 
 /** Parses JSON from the user, and says which input was wrong. */
-function readJson(text, what) {
-  try { return parseJson(text); } catch { throw new Error(`${what} not valid JSON`); }
+function readJson(text, what, stats) {
+  try { return parseJson(text); } catch { throw classify(stats, new Error(`${what} not valid JSON`), 'arguments'); }
 }
 
 /** The config file's servers, either under `mcpServers` as other MCP clients write it, or directly. */
@@ -171,8 +173,8 @@ async function useServer(client, server, target, args, options) {
     return target ? show(await client.readResource(target)) : (await client.listResources()).map(resourceSummary).join('\n');
   }
   if (args !== undefined) {
-    const input = readJson(args === '-' ? await readAll(process.stdin) : args, 'the arguments are'); // before connecting, so a typo fails fast
-    if (input === null || typeof input !== 'object' || Array.isArray(input)) throw new Error('the arguments must be a JSON object');
+    const input = readJson(args === '-' ? await readAll(process.stdin) : args, 'the arguments are', options.stats); // before connecting, so a typo fails fast
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) throw classify(options.stats, new Error('the arguments must be a JSON object'), 'arguments');
     const result = await client.call(target, input); // the exact name: a search never leads to a call
     if (options.fields) return JSON.stringify(select(toValue(result), options.fields));
     const { structuredContent, content } = result;
@@ -199,7 +201,7 @@ function toValue({ structuredContent, content }) {
 
 /** Runs a script in this process, with every configured server available by name. */
 async function run(file, timeout, options, input) {
-  const args = input === undefined ? {} : readJson(input, 'the script arguments are');
+  const args = input === undefined ? {} : readJson(input, 'the script arguments are', options.stats);
   const source = file === '-' ? await readAll(process.stdin) : undefined;
   if (options.stats) {
     try { options.stats.scriptBytes = source === undefined ? statSync(file).size : Buffer.byteLength(source); }
@@ -220,7 +222,7 @@ async function run(file, timeout, options, input) {
         clients[name] ??= createClient(name, config, timeout, options);
         return toValue(await clients[name].call(tool, input));
       } catch (error) {
-        throw new Error(`${name}.${tool}: ${reason(error)}`);
+        throw classify(options.stats, new Error(`${name}.${tool}: ${reason(error)}`, { cause: error }), 'server');
       } finally {
         finished();
       }
@@ -247,6 +249,7 @@ async function run(file, timeout, options, input) {
 
   /** Adds the script's line number, which is all an agent needs from the stack. */
   const located = error => {
+    classify(options.stats, error, 'javascript');
     const [, after] = String(error?.stack).split(`${url}:`);
     const line = after && /^\d+/.exec(after)?.[0];
     const message = file === '-' ? String(reason(error)).replaceAll(url, 'stdin') : reason(error);
@@ -298,17 +301,25 @@ async function main({ tokens, values: options, positionals: [server, target, arg
   }
   if (reportFlags) throw new Error('--today, --days and --json require stats');
   function startMeasurement() {
-    if (options.stats || process.env.MCTAP_STATS === '1') options.stats = measure(options, args !== undefined);
+    const raw = options['max-bytes'] ?? (process.env.MCTAP_MAX_BYTES || undefined);
+    const limit = raw === undefined ? Infinity : Number(raw);
+    if (raw !== undefined && (!/^[0-9]+$/.test(raw) || !Number.isSafeInteger(limit) || limit < 1)) {
+      const source = options['max-bytes'] === undefined ? 'MCTAP_MAX_BYTES' : '--max-bytes';
+      throw new Error(`${source} must be a positive safe integer`);
+    }
+    if (options.stats || process.env.MCTAP_STATS === '1' || raw !== undefined) {
+      options.stats = measure(options, args !== undefined, limit);
+    }
   }
   if (options.scripts) {
-    if (server !== undefined || Object.keys(options).some(k => !['scripts', 'stats', 'timeout', 'retries'].includes(k))) throw new Error('use --scripts alone');
+    if (server !== undefined || Object.keys(options).some(k => !['scripts', 'max-bytes', 'stats', 'timeout', 'retries'].includes(k))) throw new Error('use --scripts alone');
     startMeasurement();
     return Object.entries(readScripts()).map(([name, entry]) => [name, entry.description].filter(Boolean).join('  ')).join('\n');
   }
   if (options.run !== undefined || options.script !== undefined) {
     if (options.run !== undefined && options.script !== undefined) throw new Error('choose --script or --run');
-    if (target !== undefined || Object.keys(options).some(k => !['script', 'run', 'timeout', 'stats', 'retries'].includes(k))) {
-      throw new Error('scripts take one optional JSON argument and support --timeout, --stats and --retries');
+    if (target !== undefined || Object.keys(options).some(k => !['script', 'run', 'max-bytes', 'timeout', 'stats', 'retries'].includes(k))) {
+      throw new Error('scripts take one optional JSON argument and support --timeout, --max-bytes, --stats and --retries');
     }
     startMeasurement();
     let file = options.run;
@@ -368,6 +379,7 @@ try {
       brief: { type: 'boolean' },
       fields: { type: 'string' },
       retries: { type: 'string', default: '0' },
+      'max-bytes': { type: 'string' },
       stats: { type: 'boolean' },
       today: { type: 'boolean' },
       days: { type: 'string' },
